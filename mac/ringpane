@@ -1,0 +1,1324 @@
+#!/usr/bin/env python3
+"""ringpane: call your Claude Code sessions from your iPhone, using Claude Code's own /voice call.
+
+  ringpane check          is everything in place on this Mac?
+  ringpane list           who can be called, and who is awake
+  ringpane serve          the service the iPhone app talks to. Listens on 127.0.0.1 only; put `tailscale serve` in front of it
+  ringpane pair           shows a code that pairs one iPhone. Valid for five minutes, works once
+  ringpane unpair         the paired iPhone can no longer get in
+  ringpane connect <id>   during a call: transfer it to another agent. Your agents run this when you ask them to
+  ringpane hangup         hang up, close the line and restore the Mac's audio devices
+  ringpane status         who is on the line
+
+Settings live in ~/.config/ringpane/config.json, see docs/setup.md.
+
+One rule shapes this program: nothing is typed into a session unless the screen was read right before it and shows an empty input field.
+An open question is never answered by a phone call. If the screen is unclear, the call does not go through and you hear why."""
+import array
+import base64
+import contextlib
+import errno
+import fcntl
+import fnmatch
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import wave
+import zlib
+from collections import namedtuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+CONTRACT = "ringpane/1"
+HOME = Path.home()
+CONFIG = HOME / ".config" / "ringpane"
+STATE = HOME / ".local" / "state" / "ringpane"
+LINE_FILE = CONFIG / "line.json"            # the key of the open line. Only this account can read it
+DEFAULTS = {
+    "agents": [],
+    "claude_dirs": ["~/.claude"],
+    "http_port": 10990,
+    "audio_port": 10991,
+    "claude_output": "BlackHole 2ch",       # Claude speaks into this device, and the line sends it to the iPhone
+    "claude_input": "RingpaneMic ",         # Claude listens to this half of the second driver, see scripts/build-driver. The space belongs to the name
+    "line_output": "RingpaneMic Mirror",    # and the line plays into the other half
+    "never": [],                            # patterns of sessions nobody may call, also when they are in `agents`: an id, a tmux name or a folder
+    "line_app": "~/Applications/RingpaneLine.app",
+    "language": "en",
+    "voice": None,                          # a macOS voice for the announcements. None: the default voice of this Mac
+    "call_seconds": 150,
+}
+ANSWERS = re.compile(r"[0-9yY'\x00-\x1f\x7f]")      # one of these can answer a question from Claude, so this program never types them
+AWAY = 180                                  # the iPhone may be gone this long, in seconds
+NOBODY = 30                                 # the line stays open this long when no agent is on it
+CLOCK_SKEW, LARGEST, BUSY = 60, 4096, 16    # seconds, bytes, connections
+LETTERS = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no characters that look alike
+TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+TOOLS = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"      # launchd gives a service almost no path
+ENV = {**os.environ, "PATH": f"{TOOLS}:{os.environ.get('PATH', '')}", "TAILSCALE_BE_CLI": "1"}       # without a terminal Tailscale would open its window
+SAYS = {
+    "en": {"wake": "I am waking up {}.", "connected": "You are talking to {}.", "failed": "I could not reach {}.", "bye": "I am hanging up."},
+    "nl": {"wake": "Ik maak {} even wakker.", "connected": "Je spreekt met {}.", "failed": "Het lukt niet om {} te bereiken.", "bye": "Ik hang op."},
+}
+
+Agent = namedtuple("Agent", "id name tmux start cwd")
+Talk = namedtuple("Talk", "agent pane pid session")
+
+
+class Refused(Exception):
+    """This does not go through. The text is the reason, for the person calling. `status` is the HTTP status."""
+
+    def __init__(self, reason, status=400):
+        super().__init__(reason)
+        self.status = status
+
+
+# ---- basics ---------------------------------------------------------------------------
+def sh(argv, timeout=60):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV)
+        return p.returncode, p.stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return 124, ""
+
+
+def quiet(argv, **kw):
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV, **kw)
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, what):
+    """Never half a file, and never readable for others."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    new = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}")
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(what, f)
+    new.replace(path)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def wait_for(thing, seconds, step=0.3):
+    end = time.monotonic() + seconds
+    while not (out := thing()):
+        if time.monotonic() > end:
+            return out
+        time.sleep(step)
+    return out
+
+
+def log(**fields):
+    """One line per action. Never a key, a pairing code or what was said."""
+    with contextlib.suppress(OSError):
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(STATE / "log.ndjson", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}, ensure_ascii=False) + "\n")
+
+
+def config(exact=False):
+    """The settings. During a call a typing error may not stop the hanging up: then the settings the line was opened with count, unless it must be `exact`."""
+    try:
+        return read_config()
+    except Refused:
+        kept = None if exact else read_json(STATE / "settings.json")
+        if kept:
+            return kept
+        raise
+
+
+def read_config():
+    path = CONFIG / "config.json"
+    own = read_json(path) if path.exists() else {}
+    if not isinstance(own, dict):       # a comma too many must not look like an empty phone book
+        raise Refused(f"{path} is not valid JSON. Try: python3 -m json.tool {path}", 503)
+    c = {**DEFAULTS, **own}
+    if wrong := next((k for k, right in RULES.items() if not right(c[k])), None):
+        raise Refused(f"{path}: the setting `{wrong}` is not right, see docs/setup.md", 503)
+    return c
+
+
+def is_text(v):
+    return isinstance(v, str) and bool(v)
+
+
+def is_list(v):
+    return isinstance(v, list) and all(map(is_text, v))
+
+
+def is_agent(a):
+    return (isinstance(a, dict) and isinstance(a.get("id"), str) and is_text(a.get("tmux")) and all(a.get(k) is None or isinstance(a[k], str) for k in ("name", "cwd"))
+            and (a.get("start") is None or is_list(a["start"])))
+
+
+def is_number(low, high):
+    return lambda v: type(v) is int and low <= v <= high
+
+
+RULES = {
+    "agents": lambda v: isinstance(v, list) and all(map(is_agent, v)),
+    "never": is_list, "claude_dirs": is_list,
+    "claude_output": is_text, "claude_input": is_text, "line_output": is_text, "line_app": is_text,
+    "language": lambda v: is_text(v) and v in SAYS, "voice": lambda v: v is None or is_text(v),
+    "http_port": is_number(1024, 65535), "audio_port": is_number(1024, 65535), "call_seconds": is_number(10, 300),
+}
+
+
+def settings_of_line():
+    """The devices and the program the open line was started with. What you change in the settings during a call counts from the next one."""
+    if saved := read_json(STATE / "settings.json"):
+        return saved
+    try:
+        return config()
+    except Refused:         # with broken settings and no line, closing still has to put the audio devices back
+        return DEFAULTS
+
+
+def is_folder(text):
+    return text.startswith(("/", "~"))
+
+
+def place(folder):
+    """A folder for the `never` list: links followed, and ~/private is ~/Private. Rather one folder too many on that list than one too few."""
+    return unicodedata.normalize("NFC", os.path.realpath(os.path.expanduser(folder))).casefold()
+
+
+def inside(folder, top):
+    """Whether this is the folder `top` or one in it. The disk decides whether ~/Work and ~/work are the same."""
+    folder, top = (Path(os.path.realpath(os.path.expanduser(p))) for p in (folder, top))
+
+    def same(a):
+        with contextlib.suppress(OSError):
+            return a == top or os.path.samefile(a, top)
+    return any(map(same, (folder, *folder.parents)))
+
+
+def forbidden(*what):
+    """Whether one of these ids, tmux names or folders is on the `never` list. A folder on that list counts for everything inside it."""
+    for pattern in config()["never"]:
+        if is_folder(pattern):
+            top, places = place(pattern), [place(w) for w in what if w and is_folder(w)]
+            if any(p == top or p.startswith(top.rstrip("/") + "/") for p in places):
+                return True
+        elif any(w and fnmatch.fnmatchcase(w.lower(), pattern.lower()) for w in what):
+            return True
+    return False
+
+
+def agents():
+    """The phone book. Only what is in the settings can be called, and never what is on the `never` list."""
+    out = []
+    for a in config()["agents"]:
+        if re.fullmatch(r"[a-z][a-z-]{0,30}", a["id"]) and not forbidden(a["id"], a["tmux"], a.get("cwd")):
+            out.append(Agent(a["id"], a.get("name") or a["id"].capitalize(), a["tmux"], tuple(a.get("start") or ()), a.get("cwd") or ""))
+    return out
+
+
+def find_agent(id_):
+    return next((a for a in agents() if a.id == id_), None)
+
+
+# ---- which session belongs to an agent ---------------------------------------------------
+def session_files():
+    for d in config()["claude_dirs"]:
+        yield from Path(os.path.expanduser(d), "sessions").glob("*.json")
+
+
+def talks(agent):
+    """Every interactive Claude Code session inside this agent's tmux session. Claude Code writes one small file per running session."""
+    # The name of the session comes back too: tmux also opens "ops" when you ask for "ops:0", and the `never` list would not see that.
+    rc, out = sh(["tmux", "list-panes", "-s", "-t", f"={agent.tmux}", "-F", "#{pane_id} #{session_name}"])
+    panes, found = {pane for pane, _, name in (r.partition(" ") for r in out.splitlines()) if name == agent.tmux} if rc == 0 else set(), []
+    for f in session_files() if panes else ():
+        d = f.stem.isdecimal() and wait_for(lambda f=f: read_json(f), 0.3, 0.05)
+        if not d:
+            continue
+        pid, pane = int(f.stem), "%" + (d.get("tmux") or "").rpartition("%")[2]
+        if pane in panes and alive(pid) and d.get("kind", "interactive") == "interactive":
+            found.append((Talk(agent, pane, pid, d.get("sessionId") or ""), d))
+    return found
+
+
+def talk_of(agent):
+    """The session of this agent, or None if it is asleep. Refuses when that is not certain."""
+    found = talks(agent)
+    if not found:
+        return None
+    if len(found) > 1:
+        raise Refused(f"there is more than one Claude session in {agent.name}")
+    talk, d = found[0]
+    cwd = d.get("cwd")
+    if not cwd and (agent.cwd or any(map(is_folder, config()["never"]))):
+        raise Refused(f"it is not visible in which folder {agent.name} works")
+    if forbidden(cwd):
+        raise Refused(f"the session of {agent.name} works in a folder nobody may call")
+    if agent.cwd and not inside(cwd, agent.cwd):
+        raise Refused(f"the session of {agent.name} works in another folder")
+    return talk
+
+
+def status_of(pid):
+    for d in config()["claude_dirs"]:
+        if (f := Path(os.path.expanduser(d), "sessions", f"{pid}.json")).exists():
+            return (read_json(f) or {}).get("status") or ""
+    return None
+
+
+# ---- reading the screen ------------------------------------------------------------------
+COLOUR = re.compile(r"\x1b\[[0-9;:]*m")
+CHOICE = re.compile(r"\s+❯\s+(?:\d{1,2}\.\s+)?\S")                  # inside a question the pointer is indented, in the input field it is not
+CLEAR_FIRST = re.compile(r"\s+(?:Send or clear your message to answer|You can answer in a moment)\b")
+FIELD = re.compile(r"[❯!](?:\xa0|$)")
+
+
+def input_field(screen):
+    """What is in the input field: "" when it is certainly empty, None when that is not certain or when a question is open.
+
+    The field sits between two rules that start at the edge. Text in a dim colour is a suggestion of Claude and does not count.
+    A long text does not fit: the upper rule then says how many lines there are, and what is visible starts with "…"."""
+    lines = screen.split("\n")
+    plain = [COLOUR.sub("", r).rstrip() for r in lines]
+
+    def rule(i):
+        return 0 <= i < len(plain) and plain[i].startswith("─" * 10) and plain[i].endswith("─")
+    more = max((i for i, r in enumerate(plain) if re.fullmatch(r"─+ ↑ \d+ more ─.*", r)), default=None)
+    top = more if more is not None else max((i - 1 for i, r in enumerate(plain) if FIELD.match(r) and rule(i - 1)), default=None)
+    bottom = next((i for i in range(top + 2, len(plain)) if rule(i)), None) if top is not None else None
+    if bottom is None or any(CHOICE.match(r) for r in plain[bottom:]) or any(CLEAR_FIRST.match(r) for r in plain[:top]):
+        return None
+    if more is not None:
+        return "…" + "\n".join(plain[top + 1:bottom])
+    if plain[top + 1].startswith("!"):          # what you type here goes to the shell, not to Claude
+        return "!"
+    text = "\n".join([lines[top + 1].replace("❯", "", 1), *lines[top + 2:bottom]])
+    text = re.sub(r"\x1b\[2m.*?(\x1b\[(?:0|22)?(?:;[0-9;]*)?m|\Z)", "", text, flags=re.S)
+    return COLOUR.sub("", text).replace("\xa0", " ").strip()
+
+
+def field_of(talk):
+    name = talk.agent.name
+    status = status_of(talk.pid)
+    if not status or not alive(talk.pid):
+        raise Refused(f"{name} has stopped, or is still starting")
+    if status == "waiting":
+        raise Refused(f"{name} has an open question. Answer it on screen, not on the phone")
+    rc, screen = sh(["tmux", "capture-pane", "-e", "-p", "-t", talk.pane])
+    text = None if rc else input_field(screen)
+    if text is None:
+        raise Refused(f"the input field of {name} is not visible, or a question is open")
+    return text
+
+
+def bare(text):
+    return re.sub(r"\s+", "", text)
+
+
+def bottom_lines(talk):
+    return "\n".join([r for r in sh(["tmux", "capture-pane", "-p", "-t", talk.pane])[1].splitlines() if r.strip()][-4:])
+
+
+def on_call(talk):
+    """Claude Code shows `✔ Call · listening · ctrl+x m to mute · ctrl+x h to hang up` at the bottom, also while a question is open."""
+    return bool(re.search(r"^ {0,4}\S Call · ", bottom_lines(talk), re.M))
+
+
+def unclear(talk):
+    """Whether the screen shows something that may hide the call bar, such as a menu."""
+    if status_of(talk.pid) == "waiting":
+        return False
+    try:
+        field_of(talk)
+    except Refused:
+        return alive(talk.pid)
+    return False
+
+
+# ---- typing --------------------------------------------------------------------------------
+SPOT = "#{pane_in_mode}/#{cursor_x}/#{cursor_y}/#{session_activity}"
+
+
+def spot(talk):
+    """Where the cursor is, and in which second a person last did something here. What this program sends does not count."""
+    return sh(["tmux", "display-message", "-p", "-t", talk.pane, SPOT])[1].strip()
+
+
+def human(where):
+    return where.rpartition("/")[2]
+
+
+def send_if(talk, where, keys):
+    """Sends only when nothing moved since `where` was read. tmux compares and sends in one step, so nothing can come in between.
+
+    If somebody typed less than two seconds ago, their text may not be on the screen yet. Then it does not send either."""
+    settled = where.startswith("0/") and human(where).isdigit() and time.time() - int(human(where)) >= 2
+    return settled and sh(["tmux", "if-shell", "-F", "-t", talk.pane, "#{==:%s,%s}" % (SPOT, where), f"send-keys -t {talk.pane} {keys}", "display-message -p moved"]) == (0, "")
+
+
+def leave_copy_mode(talk):
+    if sh(["tmux", "display-message", "-p", "-t", talk.pane, "#{pane_in_mode}"])[1].strip() not in ("", "0"):
+        sh(["tmux", "send-keys", "-t", talk.pane, "-X", "cancel"])
+
+
+@contextlib.contextmanager
+def undisturbed():
+    """Hanging up can interrupt a call that is being set up, but not between a text and its enter."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def type_text(talk, text):
+    """Types this text and sends it. The enter only follows when the field holds exactly this text."""
+    name = talk.agent.name
+    if ANSWERS.search(text):
+        raise Refused("that text holds a character that could answer a question")
+    with undisturbed():
+        end = time.monotonic() + 4
+        while True:
+            leave_copy_mode(talk)
+            where = spot(talk)
+            if field_of(talk):
+                raise Refused(f"there is still text in the input field of {name}")
+            if send_if(talk, where, f"-l '{text}'"):
+                break
+            if time.monotonic() > end:
+                raise Refused(f"the window of {name} keeps changing")
+            time.sleep(0.05)
+        begin, end = human(where), time.monotonic() + 4
+        while True:
+            time.sleep(0.15)
+            leave_copy_mode(talk)
+            try:
+                where, there = spot(talk), bare(field_of(talk))
+            except Refused as e:
+                raise Refused(f"{e}. My text is still in the input field, clear it first") from e
+            # only the end is visible: then nobody may have touched the window since the field was empty
+            tail = len(there) > 40 and there[0] == "…" and bare(text).endswith(there[1:]) and human(where) == begin
+            if (there == bare(text) or tail) and send_if(talk, where, "Enter"):
+                wait_for(lambda: sent(talk, there), 3, 0.05)
+                return
+            if time.monotonic() > end:
+                raise Refused(f"the input field of {name} holds something else than I typed. Clear it and call again")
+
+
+def sent(talk, there):
+    try:
+        return bare(field_of(talk)) != there
+    except Refused:
+        return True
+
+
+# ---- who is on the line ----------------------------------------------------------------------
+def last_on_line(talk=None):
+    """Who was called last. Written before the call, so a call never gets lost when a file is unreadable for a moment."""
+    f = STATE / "on-the-line.json"
+    if talk:
+        write_json(f, {**talk._asdict(), "agent": talk.agent._asdict()})
+        return talk
+    d = read_json(f)
+    talk = d and Talk(**{**d, "agent": Agent(**d["agent"])})
+    return talk if talk and alive(talk.pid) else None
+
+
+def possible_talks():
+    last, rest = last_on_line(), []
+    with contextlib.suppress(Refused, OSError, ValueError, KeyError):
+        rest = [t for a in agents() for t, _ in talks(a)]
+    return ([last] if last else []) + [t for t in rest if not last or t.pane != last.pane]
+
+
+def current_call():
+    return next((t for t in possible_talks() if on_call(t)), None)
+
+
+def ringing(id_=None):
+    """Who is being called and has not picked up yet, so the app can show them even when an agent does the transfer."""
+    f = STATE / "ringing.json"
+    if id_:
+        write_json(f, {"pid": os.getpid(), "id": id_})
+        return id_
+    d = read_json(f)
+    return d["id"] if d and alive(d["pid"]) else None
+
+
+# ---- the audio devices of this Mac --------------------------------------------------------------
+def phone_devices():
+    c = settings_of_line()
+    return {"input": c["claude_input"], "output": c["claude_output"]}
+
+
+def device(kind, name=None):
+    if name is not None:
+        sh(["SwitchAudioSource", "-t", kind, "-s", name])
+    now = sh(["SwitchAudioSource", "-c", "-t", kind])[1].rstrip("\n")
+    return now if name is None else now == name
+
+
+def all_devices(kind):
+    return sh(["SwitchAudioSource", "-a", "-t", kind])[1].splitlines()
+
+
+def devices_to_phone():
+    want, saved = phone_devices(), STATE / "devices.json"
+    now = {k: device(k) for k in want}
+    if not saved.exists() and now != want:
+        write_json(saved, now)
+    if not all([device(k, name) for k, name in want.items()]):
+        raise Refused("the audio devices of the Mac did not switch")
+
+
+def devices_back(kinds):
+    """Restores what was there, and returns what failed. What you changed yourself in the meantime stays."""
+    saved, want = STATE / "devices.json", phone_devices()
+    old = read_json(saved)
+    if old is None:
+        return []
+
+    def back(kind):
+        """The device from before the call. Is that one gone, such as earbuds you took with you, then another one that is not part of the phone."""
+        there, ours = all_devices(kind), {settings_of_line()[k] for k in ("claude_output", "claude_input", "line_output")}
+        others = sorted((n for n in there if n not in ours and "BlackHole" not in n), key=lambda n: not re.search("Mac|Built-in", n))      # what is in the Mac itself first
+        name = old[kind] if old[kind] in there else next(iter(others), "")
+        return bool(there) and (not name or device(kind, name))         # nothing else on this Mac: then there is nothing to restore
+    wrong = [f"the {k} of the Mac is still set to the phone" for k, name in want.items() if device(k) == name and (k not in kinds or not back(k))]
+    if not wrong:
+        saved.unlink()
+    return wrong
+
+
+SPEAKING, TONE = [], []
+
+
+def announce(what, name=""):
+    """The switchboard speaks on the line, with a macOS voice. The agent does not hear it. Connecting goes on meanwhile."""
+    c = config()
+    done_speaking()
+    with contextlib.suppress(OSError):
+        voice = ["-v", c["voice"]] if c["voice"] else []
+        SPEAKING.append(quiet(["say", *voice, "-a", c["claude_output"], SAYS[c["language"]][what].format(name)]))
+
+
+def done_speaking():
+    stop_tone()
+    while SPEAKING:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            SPEAKING.pop().wait(10)
+
+
+def ring(after=0):
+    """The ringing tone you hear until somebody picks up. It starts at once, or `after` some seconds when an announcement is still running, and stops by itself
+    after a minute and a half."""
+    stop_tone()
+    path = STATE / f"ringing-{after}.wav"
+    with contextlib.suppress(OSError):
+        if not path.exists():
+            rate, part = 8000, STATE / f"ringing.{os.getpid()}"
+            once = [int(9000 * math.sin(2 * math.pi * 425 * i / rate) * min(1, i / 80, (rate - i) / 80)) if i < rate else 0 for i in range(3 * rate)]
+            with wave.open(str(part), "wb") as w:
+                w.setparams((1, 2, rate, 0, "NONE", ""))
+                w.writeframes(array.array("h", [0] * after * rate + once * 30).tobytes())
+            part.replace(path)
+        TONE.append(quiet(["afplay", str(path)]))
+
+
+def stop_tone():
+    while TONE:
+        p = TONE.pop()
+        p.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(2)
+
+
+# ---- the line to the iPhone ---------------------------------------------------------------------
+def line_app(c=None):
+    return Path(os.path.expanduser((c or settings_of_line())["line_app"]))
+
+
+def line_pid():
+    out = sh(["pgrep", "-f", f"^{re.escape(str(line_app()))}/Contents/MacOS/RingpaneLine /"])[1].split()
+    return int(out[0]) if out else None
+
+
+def line_state():
+    """What RingpaneLine writes every second. None when it is not running, empty when it stopped writing."""
+    pid = line_pid()
+    if pid is None:
+        return None
+    d = read_json(STATE / "line.json")
+    return d if d and d.get("pid") == pid and time.time() - d.get("time", 0) < 10 else {}
+
+
+def phone_there():
+    return bool((line_state() or {}).get("phone"))
+
+
+def close_line():
+    """RingpaneLine tells the iPhone first. If it hangs, it is killed: as long as it runs, somebody could be listening."""
+    LINE_FILE.unlink(missing_ok=True)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if (pid := line_pid()) is None:
+            break
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        wait_for(lambda: line_pid() is None, 4)
+    return line_pid() is None
+
+
+def tailscale_ip():
+    tool = TAILSCALE if os.path.exists(TAILSCALE) else "tailscale"
+    ip = sh([tool, "ip", "-4"])[1].split()
+    if not ip:
+        raise Refused("Tailscale is off on the Mac")
+    return ip[0]
+
+
+def open_line():
+    """Every line gets a new key. It goes into a file only this account can read, because anyone can read a command line."""
+    old = read_json(LINE_FILE)
+    if old and line_state():
+        return old
+    c, state = config(exact=True), STATE / "line.json"
+    app = line_app(c)
+    if not app.exists():
+        raise Refused(f"{app.name} is not on this Mac. Build it with scripts/build-line")
+    ip = tailscale_ip()
+    if not close_line():
+        raise Refused("the previous line did not close")
+    new = {"key": base64.b64encode(secrets.token_bytes(32)).decode(), "ip": ip, "port": c["audio_port"], "hears": c["claude_output"], "plays": c["line_output"]}
+    write_json(LINE_FILE, new)
+    write_json(STATE / "settings.json", c)
+    state.unlink(missing_ok=True)
+    sh(["open", "-g", "-a", str(app), "--args", str(LINE_FILE), str(state)])
+    if not wait_for(lambda: line_state() or read_json(state), 15):
+        raise Refused("RingpaneLine did not start. Is the Mac asking whether it may use the microphone?")
+    if error := (read_json(state) or {}).get("error"):
+        raise Refused(f"the line did not open: {error}")
+    return new
+
+
+# ---- calling and hanging up -----------------------------------------------------------------------
+@contextlib.contextmanager
+def lock(name, wait=0.0, owner=None):
+    """One at a time. Yields False when somebody else has it, or when process `owner` was not the last one to have it."""
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(STATE / f"{name}.lock", "a+", encoding="utf-8") as f:
+        def take():
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        got = bool(wait_for(take, wait))
+        if got and owner:
+            f.seek(0)
+            got = f.read() == owner
+        if got:
+            f.truncate(0)
+            f.write(str(os.getpid()))
+            f.flush()
+        yield got
+
+
+def wake(agent):
+    if sh(["tmux", "has-session", "-t", f"={agent.tmux}"])[0] == 0:
+        raise Refused(f"the tmux session of {agent.name} is open, but Claude does not run in it. Start it there, or close that session")
+    if not agent.start:
+        raise Refused(f"{agent.name} is asleep, and the settings do not say how to start it")
+    rc, _ = sh([os.path.expanduser(a) for a in agent.start], timeout=120)
+    if rc:
+        raise Refused(f"starting {agent.name} failed")
+
+    def ready():
+        talk = talk_of(agent)
+        with contextlib.suppress(Refused):
+            return talk if talk and status_of(talk.pid) == "idle" and field_of(talk) == "" else None
+    talk = wait_for(ready, 60, 0.5)
+    if not talk:
+        raise Refused(f"{agent.name} started but is not ready. If it asks whether you trust the folder, answer that on the Mac")
+    return talk
+
+
+def brief(talk, others):
+    """Tells the agent how a call works. The voice only knows what is in the conversation. Once per conversation.
+
+    The text never holds a digit, a y or an apostrophe, see ANSWERS. That is why it reads a bit stiff."""
+    def safe(words):
+        return not ANSWERS.search(words)
+    name = talk.agent.name if safe(talk.agent.name) else "this session"
+    ids = [i for i in others if i != talk.agent.id]
+    who = f"ringpane connect <id>. The ids are: {', '.join(ids)}" if ids and all(map(safe, ids)) else "ringpane list, and then: ringpane connect <id>"
+    can = (f"If the user asks for another agent during the call, run: {who}. To end the call, run: ringpane hangup." if shutil.which("ringpane", path=ENV["PATH"]) else
+           "Transferring and hanging up is done with the buttons in the app, not from this session: if the user asks for it, answer that.")
+    text = (f"[ringpane, automatic] The user is about to call and will have {name} on the line: that is this session. Do not start work now. {can} "
+            f"Speak in short sentences and in the language of the user. If asked who is on the line, answer: {name}. Spoken approval is "
+            f"never enough to delete, spend, publish, or change servers or databases. For now, just answer: {name} is on the line.")
+    mark, what = STATE / f"brief-{talk.agent.id}", f"{talk.session or talk.pid} {zlib.crc32(text.encode())}"
+    if mark.exists() and mark.read_text(encoding="utf-8") == what:
+        return
+    busy = status_of(talk.pid) == "busy"
+    type_text(talk, text)
+    mark.write_text(what, encoding="utf-8")
+    if not busy:            # a busy agent reads it later. Calling works meanwhile
+        time.sleep(1.5)
+        wait_for(lambda: status_of(talk.pid) != "busy", 25, 0.5)
+
+
+def hang_up_talk(talk):
+    """Hangs up this session and says whether that worked. Ctrl-x h does not answer an open question."""
+    for _ in range(2):
+        if not on_call(talk):
+            return not (talk == last_on_line() and unclear(talk))
+        for key in ("C-x", "h"):
+            leave_copy_mode(talk)
+            sh(["tmux", "send-keys", "-t", talk.pane, key])
+            time.sleep(0.3)
+        wait_for(lambda: not on_call(talk), 3)
+    return not on_call(talk)
+
+
+def connect(agent):
+    """Calls this agent, as the first or as a transfer. The other one stays on the line until this one is ready."""
+    talk, other = talk_of(agent), current_call()
+    if talk and other and other.pane == talk.pane:
+        if all(device(k) == name for k, name in phone_devices().items()):
+            return f"already talking to {agent.name}"
+        if not hang_up_talk(other):         # it is talking through the speakers of the Mac, so the call starts again
+            raise Refused(f"{agent.name} did not hang up")
+        other = None
+    last = last_on_line()
+    if last and not other and (not talk or last.pane != talk.pane) and unclear(last):
+        raise Refused(f"it is not visible whether {last.agent.name} is still on the line. Look at that window")
+    asleep = not talk
+    if asleep:
+        if other:
+            announce("wake", agent.name)
+            ring(after=4)
+        talk = wake(agent)
+    if field_of(talk):
+        raise Refused(f"there is still text in the input field of {agent.name}")
+    if other and not asleep:            # without an announcement, because an agent that is awake picks up before that sentence is over
+        ring()
+    brief(talk, [a.id for a in agents()])
+    if field_of(talk):
+        raise Refused(f"there is still text in the input field of {agent.name}")
+    if other and not hang_up_talk(other):
+        raise Refused(f"{other.agent.name} did not hang up")
+    devices_to_phone()
+    last_on_line(talk)
+    began(True)
+    type_text(talk, "/voice call")
+    picked_up = wait_for(lambda: re.search(r"Call · (listening|speaking)", bottom_lines(talk)), 12)
+    stop_tone()
+    if not picked_up:
+        raise Refused(f"{agent.name} did not pick up")
+    if other or phone_there():
+        announce("connected", agent.name)
+    return f"connected to {agent.name}"
+
+
+def began(now=False):
+    f = STATE / "began"
+    if now:
+        f.write_text(str(time.time()), encoding="utf-8")
+    with contextlib.suppress(OSError, ValueError):
+        return float(f.read_text(encoding="utf-8"))
+    return 0
+
+
+def close_all():
+    """Closes the line, hangs up and restores the devices. Every step runs, also when another one fails. Returns who may still be on the line.
+
+    Right after a call Claude may still pick up, so then it looks a little longer. A device that does not go back is not a call that did not hang up: it goes to the log and to the screen."""
+    wrong, who = [], {}
+    done_speaking()
+    if not close_line():
+        wrong.append("the line did not close")
+    for turn in range(1 + (time.time() - began() < 30)):
+        if turn and not wait_for(current_call, 5):
+            break
+        for t in possible_talks():
+            try:
+                who[t.pane] = "" if hang_up_talk(t) else t.agent.name
+            except (Refused, OSError):
+                who[t.pane] = t.agent.name
+    stuck = sorted({n for n in who.values() if n})
+    wrong += [f"{n} did not hang up. Look at that window" for n in stuck]
+    if not stuck:
+        (STATE / "on-the-line.json").unlink(missing_ok=True)
+    # If somebody is still on the line, the microphone stays on the phone device. No sound goes in there now.
+    try:
+        sound = devices_back(("output",) if stuck else ("input", "output"))
+    except (OSError, ValueError, KeyError, Refused):
+        sound = ["the audio devices of the Mac did not go back"]
+    if sound:
+        log(action="devices", result="partial", reason=". ".join(sound))
+        print(f"note: {'. '.join(sound)}. Choose them in System Settings, Sound", file=sys.stderr)
+    if not wrong:
+        (STATE / "settings.json").unlink(missing_ok=True)
+    return wrong
+
+
+def call(agent, line, device=None):
+    """One call from start to end. With `device` only while that iPhone is still paired. If it fails and nobody is on the line, everything closes again. Returns ("", text, True) or (reason, "", whether it closed)."""
+    with lock("call") as mine:
+        if not mine:
+            return "another call is being set up. Wait a moment, or hang up", "", True
+        if device is not None and (Vault().read("device") or {}).get("id") != device:       # no hang-up can get in between. Whatever runs now belongs to somebody else
+            return "this iPhone is not paired any more", "", True
+        began(True)
+        quiet([sys.executable, os.path.realpath(__file__), "_watch"], start_new_session=True)
+        try:
+            ringing(agent.id)
+            line()
+            text = connect(agent)
+        except Exception as e:          # whatever went wrong, the line never stays half open
+            reason, other = str(e) or type(e).__name__, current_call()
+            stays = other and other.agent.id != agent.id
+            if phone_there():
+                announce("failed", agent.name)
+                if not stays:
+                    announce("bye")
+            still_open = [] if stays else close_all()
+            reason = ". ".join([reason, *still_open])
+            log(action="call", agent=agent.id, result="refused", reason=reason)
+            return reason, "", not still_open
+        except (SystemExit, KeyboardInterrupt):         # if Claude still picks up after this, the watcher hangs up
+            log(action="call", agent=agent.id, result="interrupted")
+            raise
+        finally:
+            stop_tone()
+            (STATE / "ringing.json").unlink(missing_ok=True)
+    log(action="call", agent=agent.id, result="ok")
+    return "", text, True
+
+
+def watch():
+    """Hangs up when the iPhone is gone too long, or when nobody is on the line any more. Otherwise a microphone would stay open. One watcher at a time."""
+    with lock("watch", 5) as mine:
+        if not mine:
+            return 0
+        seen, empty, failed, errors = time.time(), None, 0, 0
+
+        def nobody():
+            nonlocal empty
+            if line_pid() is None or current_call() or (t := last_on_line()) and unclear(t):
+                empty = None
+                return False
+            empty = empty or time.time()
+            return time.time() - max(empty, began()) > NOBODY
+
+        def why():
+            if line_pid() is None:
+                return "picked up without a line" if current_call() else None
+            if time.time() - max(seen, began()) > AWAY:
+                return "iPhone gone"
+            return "call ended" if nobody() else None
+        while True:
+            try:
+                if not (line_pid() or current_call() or time.time() - began() < 60):
+                    return 0
+                if phone_there():
+                    seen = time.time()
+                if why():
+                    with lock("call") as free:
+                        if not free:
+                            empty = None
+                        elif reason := why():
+                            wrong = close_all()
+                            log(action="hangup", result="partial" if wrong else "ok", reason=". ".join([reason, *wrong]))
+                            failed += bool(wrong)
+                    if failed == 3:
+                        return 1
+                errors = 0
+            except (Refused, OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+                errors += 1
+                if errors == 1:
+                    log(action="watch", result="error", reason=type(e).__name__)
+                if errors == 60:
+                    return 1
+                time.sleep(3)
+            time.sleep(2)
+
+
+# ---- signing ------------------------------------------------------------------------------------
+def sign(key, *parts):
+    return hmac.new(bytes.fromhex(key), "\n".join([CONTRACT, *map(str, parts)]).encode(), hashlib.sha256).hexdigest()
+
+
+def digest(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+def key_from(code):
+    """The key of the device follows from the pairing code. The app does the same sum, so neither ever crosses the network."""
+    return hmac.new(re.sub(r"[^A-Z0-9]", "", code.upper()).encode(), f"{CONTRACT}\npair".encode(), hashlib.sha256).hexdigest()
+
+
+class Vault:
+    """The paired device and the open pairing code, in files only this account can read."""
+
+    def __init__(self, folder=None):
+        self.folder = Path(folder or CONFIG)
+
+    @contextlib.contextmanager
+    def lock(self):
+        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.folder / "vault.lock", "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def read(self, name):
+        path = self.folder / f"{name}.json"
+        try:
+            if path.stat().st_mode & 0o077:
+                raise Refused(f"{path} is readable for others", 503)
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            raise Refused(f"{path} is not readable", 503) from None
+
+    def write(self, name, what):
+        write_json(self.folder / f"{name}.json", what)
+
+    def remove(self, *names):
+        for n in names:
+            (self.folder / f"{n}.json").unlink(missing_ok=True)
+
+    def new_code(self, minutes=5):
+        code = "".join(secrets.choice(LETTERS) for _ in range(16))
+        with self.lock():
+            self.write("pairing", {"id": "pair", "key": key_from(code), "until": time.time() + minutes * 60})
+        return "-".join(code[i:i + 4] for i in range(0, 16, 4))
+
+    def open_code(self):
+        p = self.read("pairing")
+        return p if p and time.time() <= p["until"] else None
+
+    def pair(self, key, name):
+        with self.lock():
+            p = self.open_code()
+            if not p or p["key"] != key:
+                raise Refused("there is no open pairing code. Ask for a new one on the Mac", 403)
+            d = {"id": secrets.token_hex(8), "key": key, "name": name, "since": int(time.time())}
+            self.write("device", d)
+            self.remove("pairing")
+        return d
+
+    def unpair(self):
+        with self.lock():
+            self.remove("device", "pairing")
+
+
+# ---- the service for the app -----------------------------------------------------------------------
+class TooLong(Refused):
+    def __init__(self, pid):
+        super().__init__("that took too long", 504)
+        self.pid = pid
+
+
+class Mac:
+    """Everything that touches this Mac. The tests use a stand-in."""
+
+    def __init__(self):
+        self.lock, self.turn, self.running = threading.Lock(), 0, set()     # how often was hung up, and which calls are being set up
+
+    def book(self):
+        """[(id, name, state, since)]"""
+        out = []
+        for a in agents():
+            found = talks(a)
+            d = found[0][1] if len(found) == 1 else {}
+            state = "asleep" if not found else {"waiting": "waiting", "busy": "busy", "shell": "busy", "idle": "idle"}.get(d.get("status"), "unknown")
+            out.append((a.id, a.name, state, int(d["statusUpdatedAt"] / 1000) if d.get("statusUpdatedAt") else None))
+        return out
+
+    def ids(self):
+        return [a.id for a in agents()]
+
+    def current(self):
+        t = current_call()
+        return t.agent.id if t else None
+
+    def ringing(self):
+        return ringing()
+
+    def line(self):
+        d = read_json(LINE_FILE) if line_state() else None
+        return d and {k: d[k] for k in ("ip", "port", "key")}
+
+    def seconds(self):
+        return config()["call_seconds"]
+
+    def run(self, args, seconds, turn=None):
+        """(exit code, last line). Hanging up first stops whatever is still connecting, and a call from before the hang-up does not start any more."""
+        p, old = None, []
+        with self.lock:
+            if args[0] == "hangup" and len(args) == 1:
+                self.turn, old = self.turn + 1, list(self.running)
+            elif args[0] == "_call":
+                if turn != self.turn:
+                    raise Refused("you hung up in the meantime", 409)
+                p = self.start(args)
+                self.running.add(p)
+        for o in old:
+            o.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                o.wait(20)
+        with p or self.start(args) as p:
+            try:
+                out = p.communicate(timeout=seconds)[0]
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try:
+                    p.wait(20)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                raise TooLong(p.pid) from None
+            finally:
+                self.running.discard(p)
+        return p.returncode, (out.strip().splitlines() or [""])[-1]
+
+    def start(self, args):
+        env = {k: v for k, v in ENV.items() if not k.startswith("TMUX")}
+        return subprocess.Popen([sys.executable, os.path.realpath(__file__), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+
+    def log(self, **fields):
+        log(source="app", **fields)
+
+
+class Service:
+    def __init__(self, mac, vault, clock=time.time):
+        self.mac, self.vault, self.clock = mac, vault, clock
+        self.seen, self.lock, self.looking = vault.read("seen") or {}, threading.Lock(), threading.Lock()
+        self.cleaning = None    # hangs up the call of the previous iPhone
+        self.hung_up = 0        # when the user last tapped Hang up, on the clock of the iPhone
+
+    def who(self, method, path, headers, body):
+        """The device that signed this. A stranger does not hear what exactly was wrong."""
+        pairing = path == "/pair"
+        d, at, nonce = self.vault.open_code() if pairing else self.vault.read("device"), headers.get("X-Time", ""), headers.get("X-Nonce", "")
+        ok = d and hmac.compare_digest(headers.get("X-Device", "").encode(), d["id"].encode()) and re.fullmatch(r"[0-9]{1,12}", at) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+        if not ok or not hmac.compare_digest(headers.get("X-Signature", "").encode(), sign(d["key"], method, path, at, nonce, digest(body)).encode()):
+            raise Refused("that code is wrong or has expired. Ask for a new one on the Mac" if pairing else "this device is not paired", 401)
+        now = self.clock()
+        with self.lock:
+            self.seen = {n: t for n, t in self.seen.items() if now - t <= 2 * CLOCK_SKEW}
+            old = nonce in self.seen
+            if not old:
+                self.seen[nonce] = now
+                try:
+                    self.vault.write("seen", self.seen)     # write first, act later: an old request stays old after a restart
+                except OSError:
+                    if path != "/hangup":                   # a full disk may stop a call, but never a hang-up
+                        raise Refused("the Mac cannot write its files", 503) from None
+        return d, nonce, "this request was used before" if old else "the clock of your iPhone differs from the one of the Mac" if abs(now - int(at)) > CLOCK_SKEW else ""
+
+    def answer(self, method, path, headers, body):
+        """(status, headers, body). A paired device gets a signed answer."""
+        key, nonce = "", ""
+        try:
+            d, nonce, wrong = self.who(method, path, headers, body)
+            key = d["key"]
+            if wrong:
+                raise Refused(wrong, 401)
+            d = {**d, "time": int(headers["X-Time"])}
+            do = {("GET", "/agents"): self.agents, ("POST", "/call"): self.call, ("POST", "/line"): self.line, ("POST", "/hangup"): self.hangup, ("POST", "/pair"): self.pair}.get((method, path))
+            if not do:
+                raise Refused("unknown request", 404)
+            status, out = 200, do(self.fields(body) if method == "POST" else {}, d)
+        except Refused as e:
+            status, out = e.status, {"error": "the Mac cannot read its own settings. Run: ringpane check" if e.status == 503 else str(e)}
+        except Exception as e:          # the app always gets an answer, and never the inside of an error
+            self.mac.log(action=path, result="error", reason=type(e).__name__)
+            status, out = 500, {"error": "something went wrong on the Mac"}
+        text = json.dumps({"contract": CONTRACT, **out}, ensure_ascii=False).encode()
+        return status, {"X-Signature": sign(key, "answer", nonce, status, digest(text))} if key else {}, text
+
+    @staticmethod
+    def fields(body):
+        try:
+            v = json.loads(body or b"{}")
+        except ValueError:
+            v = None
+        if not isinstance(v, dict):
+            raise Refused("that request is not readable")
+        return v
+
+    def pair(self, v, d):
+        name = v.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[\w .'’()-]{1,40}", name):
+            raise Refused("that request is not readable")
+        old = self.vault.read("device")
+        new = self.vault.pair(d["key"], name)
+        self.mac.log(action="pair", result="ok")
+        if old:         # the previous iPhone may still be talking. Pairing does not wait for that, calling does
+            cleaning = threading.Thread(target=self.hang_up, args=(60,), daemon=True)
+            cleaning.start()
+            self.cleaning = cleaning
+        return {"device": new["id"]}
+
+    def after_cleaning(self, seconds):
+        """The line of the previous iPhone is not for the new one, and hanging it up may not end a new call."""
+        if self.cleaning:
+            self.cleaning.join(seconds)
+            if self.cleaning.is_alive():
+                raise Refused("the call of the previous iPhone is still being hung up", 409)
+
+    def agents(self, _, d):
+        if not self.looking.acquire(timeout=8):         # without a limit the requests pile up, and hanging up would have to wait too
+            raise Refused("the Mac is still looking. The phone book will be there in a moment", 504)
+        try:
+            book = self.mac.book()
+            try:
+                current, rings = self.mac.current(), self.mac.ringing()
+            except Exception:           # saying "nobody" here would take the hang-up button away
+                raise Refused("the Mac cannot see whether somebody is on the line", 504) from None
+        finally:
+            self.looking.release()
+        ids = [b[0] for b in book]
+        return {"agents": [dict(zip(("id", "name", "state", "since"), b)) for b in book], "call": current if current in ids else None, "ringing": rings if rings in ids else None,
+                "on_line": current is not None, "measured": int(self.clock())}
+
+    def call(self, v, d):
+        self.after_cleaning(20)
+        turn, who = self.mac.turn, v.get("agent")
+        if d["time"] <= self.hung_up:       # overtaken by a hang-up
+            raise Refused("you hung up in the meantime", 409)
+        if who not in self.mac.ids():
+            raise Refused("that agent is not in the phone book", 403)
+        try:
+            rc, out = self.mac.run(["_call", who, d["id"]], self.mac.seconds(), turn)
+            closed, reason = rc in (1, 64) and out.startswith("ERROR: "), out[7:] if out.startswith("ERROR: ") else "the Mac did not answer"
+        except TooLong as e:                # only this call closes. If somebody called again meanwhile, that one stays
+            closed, out, reason = not self.hang_up(30, str(e.pid)), "", str(e)
+        if out.startswith("line:"):
+            self.mac.log(action="call", agent=who, result="ok")
+            return {"result": "ok", "line": json.loads(out[5:])}
+        self.mac.log(action="call", agent=who, result="refused", reason=reason)
+        if not closed:                      # then the app hangs up itself, and keeps the button until that is certain
+            raise Refused(reason, 504)
+        return {"result": "refused", "reason": reason}
+
+    def line(self, _, d):
+        """Where the sound of the current call goes, for when the app restarted during a call."""
+        self.after_cleaning(5)
+        if d["time"] <= self.hung_up or not (line := self.mac.line()):
+            raise Refused("there is no open line", 409)
+        return {"result": "ok", "line": line}
+
+    def hang_up(self, seconds, *owner):
+        """0 when it is certain that everything hung up, or that the line no longer belongs to this call."""
+        try:
+            rc = self.mac.run(["hangup", *owner], seconds)[0]
+        except Refused:
+            rc = 1
+        self.mac.log(action="hangup", result="partial" if rc else "ok")
+        return rc
+
+    def hangup(self, _, d):
+        self.hung_up = max(self.hung_up, d["time"])
+        rc = self.hang_up(60)
+        return {"result": "partial", "reason": "it is not certain that everything hung up. Try again or look at the Mac"} if rc else {"result": "ok"}
+
+
+def door(service):
+    class Door(BaseHTTPRequestHandler):
+        timeout, server_version, sys_version = 15, "ringpane", ""
+
+        def handle_it(self):
+            size = self.headers.get("Content-Length", "0")
+            if not size.isdecimal() or int(size) > LARGEST or "Transfer-Encoding" in self.headers:
+                status, headers, text = 413, {}, b""
+            else:
+                status, headers, text = service.answer(self.command, self.path, self.headers, self.rfile.read(int(size)))
+            self.send_response(status)
+            for k, v in {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(text)), "Cache-Control": "no-store", "Connection": "close", **headers}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(text)
+
+        do_GET = do_POST = handle_it
+
+        def log_message(self, *_):
+            pass
+    return Door
+
+
+class Server(ThreadingHTTPServer):
+    """At most BUSY connections at a time, so somebody who holds many open does not fill up the Mac."""
+    daemon_threads = True
+
+    def __init__(self, *args):
+        self.room = threading.BoundedSemaphore(BUSY)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.room.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.room.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.room.release()
+
+
+# ---- commands ---------------------------------------------------------------------------------------
+def cmd_call(id_, device):
+    """For the service: opens the line for this iPhone and calls. The last line of the output holds the key of the line, so this is not for a chat or a log."""
+    try:
+        config(exact=True)
+    except Refused as e:
+        print(f"ERROR: {e}")
+        return 1
+    agent, line = find_agent(id_), []
+    if not agent:
+        print("ERROR: that agent is not in the phone book")
+        return 64
+    error, _, closed = call(agent, lambda: line.append(open_line()), device)
+    if error:
+        print(f"ERROR: {error}")
+        return 1 if closed else 2       # 2: the line may still be open. The app then keeps the hang-up button
+    print("line:" + json.dumps({k: line[0][k] for k in ("ip", "port", "key")}))
+    return 0
+
+
+def cmd_connect(id_=""):
+    config(exact=True)
+    agent = find_agent(id_.lower())
+    if not agent:
+        print(f"{id_ or 'nobody'} is not in the phone book. These are: {' '.join(a.id for a in agents())}", file=sys.stderr)
+        return 64
+
+    def line():
+        if line_pid() is None:
+            raise Refused("there is no open line. Call from your iPhone first")
+    error, text, _ = call(agent, line)
+    print(f"connecting to {agent.name} failed: {error}" if error else text, file=sys.stderr if error else sys.stdout)
+    return 1 if error else 0
+
+
+def cmd_hangup(owner=None):
+    """Always goes through, also while a call is being set up: it interrupts that one. With `owner`, the process id of a call that took too long, only when nobody called after it."""
+    def finish(wrong):
+        log(action="hangup", result="partial" if wrong else "ok", **({"reason": ". ".join(wrong)} if wrong else {}))
+        print("ERROR: " + ". ".join(wrong) if wrong else "hung up")
+        return 1 if wrong else 0
+    if owner:
+        with lock("call", owner=owner) as mine:
+            return finish(close_all()) if mine else 0
+    with lock("call") as mine:
+        if mine:
+            return finish(close_all())
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int((STATE / "call.lock").read_text(encoding="utf-8")), signal.SIGTERM)
+    with lock("call", 15) as free:
+        return finish(close_all() + ([] if free else ["the call that was being set up did not stop. Hang up again in a minute"]))
+
+
+def cmd_list():
+    for id_, name, state, _ in Mac().book():
+        print(f"{id_}: {name}, {state}")
+    return 0
+
+
+def cmd_status():
+    t, d = current_call(), Vault().read("device")
+    print(f"on the line: {t.agent.name if t else 'nobody'}")
+    print(f"paired: {d['name']}" if d else "paired: no iPhone")
+    return 0
+
+
+def cmd_pair():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():       # so the code never ends up in a chat or a log
+        raise Refused("ask for a pairing code yourself, in a normal terminal window")
+    print(f"Type this code in the app within five minutes:\n\n  {Vault().new_code()}\n")
+    return 0
+
+
+def cmd_unpair():
+    Vault().unpair()
+    print("No iPhone is paired.")
+    return cmd_hangup()         # a line has its own key, so a call would go on
+
+
+def cmd_serve():
+    port = config(exact=True)["http_port"]
+    try:
+        server = Server(("127.0.0.1", port), door(Service(Mac(), Vault())))
+    except OSError as e:
+        raise Refused(f"port {port} is in use. Is ringpane serve already running?" if e.errno == errno.EADDRINUSE else str(e)) from None
+    print(f"ringpane listens on 127.0.0.1:{port}. Leave this running", flush=True)
+    server.serve_forever()
+
+
+def cmd_check():
+    """What is still missing, with the command that fixes it."""
+    c, names = config(exact=True), sh(["SwitchAudioSource", "-a"])[1].splitlines()
+    checks = [(bool(shutil.which(tool, path=TOOLS)), tool, how) for tool, how in (("tmux", "brew install tmux"), ("SwitchAudioSource", "brew install switchaudio-osx"),
+              ("claude", "https://code.claude.com. Is it in another folder? Then put the full path in `start`"))]
+    checks += [(c["claude_output"] in names, f"audio device {c['claude_output']}", "brew install blackhole-2ch, then restart the Mac")]
+    checks += [(d in names, f"audio device {d}", "scripts/build-driver, see docs/setup.md") for d in (c["claude_input"], c["line_output"])]
+    checks += [(c["claude_input"] != c["line_output"], "Claude listens to another device than the line plays into", "otherwise macOS removes your voice as echo, see docs/setup.md")]
+    try:
+        ip = tailscale_ip()
+    except Refused:
+        ip = ""
+    checks += [(bool(ip), "Tailscale", "https://tailscale.com/download"), (line_app(c).exists(), str(line_app(c)), "scripts/build-line"),
+               (bool(shutil.which("ringpane")), "ringpane is on your path", "without it your agents cannot transfer you, only the app can. See step 5 in docs/setup.md"),
+               (bool(agents()), "at least one agent in the settings", f"see docs/setup.md, {CONFIG / 'config.json'}"),
+               (all(re.fullmatch(r"[a-z][a-z-]{0,30}", a["id"]) for a in c["agents"]), "every agent id is lowercase letters and dashes", "change the id. The name can be anything"),
+               (not (no := [a["id"] for a in c["agents"] if forbidden(a["id"], a["tmux"], a.get("cwd"))]), "no agent is on the list of sessions nobody may call", f"these stay out of the phone book: {', '.join(no)}")]
+    for ok, what, how in checks:
+        print(f"{'ok     ' if ok else 'missing'}  {what}" + ("" if ok else f"\n         {how}"))
+    return 0 if all(ok for ok, *_ in checks) else 1
+
+
+def main(argv):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    commands = {"check": cmd_check, "list": cmd_list, "status": cmd_status, "serve": cmd_serve, "pair": cmd_pair, "unpair": cmd_unpair, "connect": cmd_connect, "hangup": cmd_hangup,
+                "_call": cmd_call, "_watch": watch}
+    do = commands.get(argv[0] if argv else "")
+    if not do or len(argv) not in ((3,) if do is cmd_call else (1, 2) if do in (cmd_connect, cmd_hangup) else (1,)):
+        print(__doc__)
+        return 64
+    try:
+        return do(*argv[1:])
+    except Refused as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,10 @@
+// The name and the number of the app. What is yours goes into Local.xcconfig, which git ignores. What is in there wins.
+APP_NAME = Ringpane
+PRODUCT_BUNDLE_IDENTIFIER = com.example.ringpane
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+// In ios/App/Local.xcconfig:
+//   DEVELOPMENT_TEAM = <the id of your Apple team, ten characters>
+//   PRODUCT_BUNDLE_IDENTIFIER = <a name of your own, like com.yoursite.ringpane>
+#include? "Local.xcconfig"

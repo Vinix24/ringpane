@@ -1,0 +1,27 @@
+#!/bin/bash
+# Builds RingpaneMic.driver: a second BlackHole, split into a microphone and a loudspeaker. Installing it is up to you.
+#
+# Why not simply BlackHole 16ch? One BlackHole is a microphone and a loudspeaker at the same time. macOS then plays your voice into a device and hears it
+# come back from that same device, takes it for echo and removes it. In a split driver those are two devices.
+#
+# BlackHole is not part of this repository. It has its own license (GPL-3.0): https://github.com/ExistentialAudio/BlackHole
+set -euo pipefail
+commit=${BLACKHOLE_COMMIT:-fd80bb03a7e64de91f95698acff67168d28ab195}
+here=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$here/build"
+cd "$here/build"
+[ -d BlackHole ] || git clone --quiet https://github.com/ExistentialAudio/BlackHole
+cd BlackHole
+git checkout --quiet "$commit"
+
+defs='$GCC_PREPROCESSOR_DEFINITIONS kDriver_Name=\"RingpaneMic\" kPlugIn_BundleID=\"com.example.RingpaneMic\" kPlugIn_Icon=\"BlackHole.icns\"'
+defs+=' kHas_Driver_Name_Format=false kDevice_IsHidden=false kDevice_HasInput=true kDevice_HasOutput=false'
+defs+=' kDevice2_IsHidden=false kDevice2_HasInput=false kDevice2_HasOutput=true'
+xcodebuild -quiet -project BlackHole.xcodeproj -target BlackHole -configuration Release PRODUCT_NAME=RingpaneMic PRODUCT_BUNDLE_IDENTIFIER=com.example.RingpaneMic \
+    CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= GCC_PREPROCESSOR_DEFINITIONS="$defs"
+
+driver=$PWD/build/Release/RingpaneMic.driver
+codesign --verify --strict "$driver"
+echo "Built: $driver"
+echo "Now install it. That needs your password, and all sound on the Mac stops for a moment:"
+echo "  sudo cp -R '$driver' /Library/Audio/Plug-Ins/HAL/ && sudo killall -9 coreaudiod"

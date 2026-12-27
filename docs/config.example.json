@@ -1,0 +1,18 @@
+{
+  "agents": [
+    {
+      "id": "writer",
+      "name": "Writer",
+      "tmux": "writer",
+      "cwd": "~/writing",
+      "start": ["tmux", "new-session", "-d", "-s", "writer", "-c", "~/writing", "claude"]
+    },
+    {
+      "id": "planner",
+      "name": "Planner",
+      "tmux": "planner"
+    }
+  ],
+  "never": ["ops", "client-*", "~/Private"],
+  "language": "en"
+}

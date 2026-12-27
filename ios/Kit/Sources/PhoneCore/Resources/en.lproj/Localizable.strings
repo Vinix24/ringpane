@@ -1,0 +1,17 @@
+"Your agent" = "Your agent";
+"Your Mac cannot be reached. Is Tailscale on, on your iPhone, and is the Mac on?" = "Your Mac cannot be reached. Is Tailscale on, on your iPhone, and is the Mac on?";
+"This iPhone is no longer paired. Unpair it in Settings, then pair it again." = "This iPhone is no longer paired. Unpair it in Settings, then pair it again.";
+"The answer did not verifiably come from your Mac. Nothing was done with it." = "The answer did not verifiably come from your Mac. Nothing was done with it.";
+"Your Mac gave an answer this app does not know. Update the app or the Mac." = "Your Mac gave an answer this app does not know. Update the app or the Mac.";
+"the Mac did not say why" = "the Mac did not say why";
+"it is not certain that everything hung up" = "it is not certain that everything hung up";
+"that code is wrong or has expired. Ask for a new one on the Mac" = "that code is wrong or has expired. Ask for a new one on the Mac";
+"The Mac hung up again." = "The Mac hung up again.";
+"The call was interrupted." = "The call was interrupted.";
+"The call was ended." = "The call was ended.";
+"Hanging up is not confirmed." = "Hanging up is not confirmed.";
+"Try again." = "Try again.";
+"That address is not right. It looks like this: mac.yourname.ts.net:8443." = "That address is not right. It looks like this: mac.yourname.ts.net:8443.";
+"The key cannot be stored on this iPhone, so it is not paired." = "The key cannot be stored on this iPhone, so it is not paired.";
+"The pairing stays for now, because it is not certain that the Mac hung up. Try again." = "The pairing stays for now, because it is not certain that the Mac hung up. Try again.";
+"The key cannot be erased. Try again." = "The key cannot be erased. Try again.";

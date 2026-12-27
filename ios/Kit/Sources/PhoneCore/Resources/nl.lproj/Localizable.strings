@@ -1,0 +1,17 @@
+"Your agent" = "Je agent";
+"Your Mac cannot be reached. Is Tailscale on, on your iPhone, and is the Mac on?" = "Je Mac is niet bereikbaar. Staat Tailscale aan op je iPhone, en staat de Mac aan?";
+"This iPhone is no longer paired. Unpair it in Settings, then pair it again." = "Deze iPhone is niet meer gekoppeld. Ontkoppel hem bij Instellingen en koppel hem opnieuw.";
+"The answer did not verifiably come from your Mac. Nothing was done with it." = "Het antwoord kwam niet aantoonbaar van je Mac. Er is niets mee gedaan.";
+"Your Mac gave an answer this app does not know. Update the app or the Mac." = "Je Mac gaf een antwoord dat deze app niet kent. Werk de app of de Mac bij.";
+"the Mac did not say why" = "de Mac zei niet waarom";
+"it is not certain that everything hung up" = "het is niet zeker of alles ophing";
+"that code is wrong or has expired. Ask for a new one on the Mac" = "die code klopt niet of is verlopen. Vraag een nieuwe op de Mac";
+"The Mac hung up again." = "De Mac hing weer op.";
+"The call was interrupted." = "Het bellen is afgebroken.";
+"The call was ended." = "Het gesprek is beëindigd.";
+"Hanging up is not confirmed." = "Ophangen is niet bevestigd.";
+"Try again." = "Probeer het opnieuw.";
+"That address is not right. It looks like this: mac.yourname.ts.net:8443." = "Dat adres klopt niet. Het ziet er zo uit: mac.jouwnaam.ts.net:8443.";
+"The key cannot be stored on this iPhone, so it is not paired." = "De sleutel is op deze iPhone niet te bewaren, dus hij is niet gekoppeld.";
+"The pairing stays for now, because it is not certain that the Mac hung up. Try again." = "De koppeling blijft nog staan, want het is niet zeker of de Mac ophing. Probeer het opnieuw.";
+"The key cannot be erased. Try again." = "De sleutel is niet te wissen. Probeer het opnieuw.";

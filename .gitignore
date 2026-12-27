@@ -1,0 +1,8 @@
+.DS_Store
+__pycache__/
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+ios/App/Local.xcconfig
