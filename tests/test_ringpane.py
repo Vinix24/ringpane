@@ -266,6 +266,271 @@ class Typing(Base):
         self.assertIn("ringpane list", self.sent[0])
 
 
+class HangingUp(Base):
+    """An update of Claude Code may change the look of the call bar. macOS still says who uses the microphone."""
+
+    def setUp(self):
+        super().setUp()
+        self.talk = R.Talk(R.agents()[0], "%1", 10, "s")
+        self.bar, self.microphone, self.keys, self.works = "", True, [], True
+        for name, value in {"bottom_lines": lambda t: self.bar, "listens": lambda t: self.microphone, "unclear": lambda t: False, "leave_copy_mode": lambda t: None, "alive": lambda pid: True,
+                            "sh": self.sh, "wait_for": lambda thing, seconds, step=0.3: thing()}.items():
+            self.patch(name, value)
+        p = mock.patch.object(R.time, "sleep")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def sh(self, argv, timeout=60):
+        self.assertEqual(argv[1], "send-keys")
+        self.keys.append(argv[-1])
+        self.assertLess(len(self.keys), 20, "it keeps hanging up")
+        if argv[-1] == "h" and self.works:
+            self.bar, self.microphone = "", False
+        return 0, ""
+
+    def test_an_unknown_call_bar_is_still_hung_up(self):
+        R.remember(self.talk)
+        self.assertTrue(R.hang_up_talk(self.talk))
+        self.assertEqual((self.keys, self.microphone), (["C-x", "h"], False))
+
+    def test_as_long_as_the_microphone_is_in_use_it_did_not_hang_up(self):
+        self.works, back = False, []
+        for name, value in {"possible_talks": lambda: [self.talk], "close_line": lambda: True, "done_speaking": lambda: None, "began": lambda now=False: 0, "devices_back": lambda kinds: back.append(kinds) or []}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        self.assertEqual(R.close_all(), ["Writer did not hang up. Look at that window"])
+        self.assertEqual(back, [("output",)])           # the microphone of the Mac stays away from Claude
+        self.assertEqual(R.last_on_line(), self.talk)   # so hanging up again tries again
+
+    def test_right_after_a_call_it_waits_for_the_microphone_too(self):
+        self.microphone, looked = False, []
+
+        def wait_for(thing, seconds, step=0.3):
+            if seconds == 5:
+                looked.append(1)
+                self.microphone = True
+            return thing()
+        for name, value in {"wait_for": wait_for, "possible_talks": lambda: [self.talk], "close_line": lambda: True, "done_speaking": lambda: None, "began": lambda now=False: time.time(), "devices_back": lambda kinds: []}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        self.assertEqual((R.close_all(), looked, self.keys), ([], [1], ["C-x", "h"]))
+
+    def test_the_watcher_hangs_up_whoever_picks_up_late(self):
+        """You hang up before Claude picks up, and it does so later, with an unknown bar. Hanging up again does not make it forget."""
+        for again, late in ((None, 8), (29, 35), (None, 55)):
+            with self.subTest((again, late)):
+                self.late(again, late)
+
+    def late(self, again, late):
+        clock, self.microphone = [1000.0], False
+        self.keys.clear()
+
+        def sleep(seconds):
+            clock[0] += seconds
+            self.assertLess(clock[0], 1200, "it does not stop")
+            self.microphone = 1000 + late <= clock[0] and not self.keys
+
+        def wait_for(thing, seconds, step=0.3):
+            end = clock[0] + seconds
+            while not (seen := thing()) and clock[0] < end:
+                sleep(step)
+            return seen
+        for name, value in {"wait_for": wait_for, "agents": lambda: [], "close_line": lambda: True, "done_speaking": lambda: None, "began": lambda now=False: 1000.0, "devices_back": lambda kinds: [], "line_pid": lambda: None, "phone_there": lambda: False}.items():
+            self.patch(name, value)
+        with mock.patch.object(R.time, "sleep", sleep), mock.patch.object(R.time, "time", lambda: clock[0]):
+            R.remember(self.talk)
+            self.assertEqual((R.close_all(), self.keys), ([], []))      # nobody there yet
+            if again:
+                clock[0] = 1000.0 + again
+                self.assertEqual((R.close_all(), self.keys), ([], []))
+            self.assertIsNone(R.last_on_line())                         # hung up
+            self.assertEqual(R.possible_talks(), [self.talk])           # but not forgotten
+            self.assertEqual(R.watch(), 0)
+            self.assertEqual((self.keys, self.microphone, R.called()), (["C-x", "h"], False, []))
+
+    def test_the_watcher_does_not_forget_a_call_that_starts_just_then(self):
+        new, asked = R.Talk(R.agents()[1], "%2", 20, "t"), []
+
+        def line_pid():
+            asked.append(1)
+            if len(asked) == 1:
+                return None
+            if len(asked) == 2:
+                R.remember(new)
+                return 5
+            raise KeyboardInterrupt         # enough seen
+        for name, value in {"line_pid": line_pid, "possible_talks": lambda: [], "listens": lambda t: False, "began": lambda now=False: 0, "phone_there": lambda: True}.items():
+            self.patch(name, value)
+        with self.assertRaises(KeyboardInterrupt):
+            R.watch()
+        self.assertEqual(R.last_on_line(), new)
+
+    def test_the_watcher_does_not_forget_while_a_call_is_being_set_up(self):
+        waited = []
+
+        def sleep(seconds):
+            waited.append(1)
+            raise KeyboardInterrupt
+        for name, value in {"line_pid": lambda: None, "possible_talks": lambda: [], "listens": lambda t: False, "began": lambda now=False: 0, "phone_there": lambda: False}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        with R.lock("call") as mine, mock.patch.object(R.time, "sleep", sleep), self.assertRaises(KeyboardInterrupt):
+            self.assertTrue(mine)
+            R.watch()
+        self.assertEqual((R.last_on_line(), waited), (self.talk, [1]))
+
+    def test_somebody_who_picks_up_late_does_not_stay_on_during_the_next_call(self):
+        """The first one was hung up before it picked up. It does so while the second one is woken up."""
+        self.microphone, order = False, []
+        other = R.Talk(R.agents()[1], "%2", 20, "t")
+
+        def wake(agent):
+            self.microphone = True
+            return other
+        for name, value in {"agents": lambda: [], "listens": lambda t: t == self.talk and self.microphone, "talk_of": lambda agent: None, "wake": wake, "field_of": lambda t: "", "brief": lambda t, ids: None,
+                            "devices_to_phone": lambda: order.append(self.microphone), "type_text": lambda t, text: order.append(t.pane), "stop_tone": lambda: None}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        R.remember()
+        self.assertIsNone(R.current_call())
+        with self.assertRaises(R.Refused):
+            R.connect(other.agent)
+        self.assertEqual((order, self.keys), ([False, "%2"], ["C-x", "h"]))
+
+    def test_somebody_who_picks_up_during_the_next_call_is_hung_up_alone(self):
+        second, clock, hung_up = R.Talk(R.agents()[1], "%2", 20, "t"), [1000.0], []
+
+        def hang(talk):
+            hung_up.append((talk.pane, clock[0]))
+            return True
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if clock[0] > 1090:
+                raise KeyboardInterrupt         # enough seen
+        for bar in (False, True):               # with an unknown bar, and with the known one
+            clock[0] = 1000.0
+            hung_up.clear()
+            on = lambda t: t == second or t == self.talk and clock[0] >= 1025 and not hung_up
+            dictating = lambda t, bar=bar, on=on: on(t) and not bar or t == self.talk and clock[0] >= 1070      # after a minute it is your own business again
+            for name, value in {"agents": lambda: [], "listens": dictating, "on_call": lambda t, state="", bar=bar, on=on: on(t) and (bar or t == second), "hang_up_talk": hang, "began": lambda now=False: 1020.0, "line_pid": lambda: 5, "phone_there": lambda: True}.items():
+                self.patch(name, value)
+            with self.subTest(bar), mock.patch.object(R.time, "sleep", sleep), mock.patch.object(R.time, "time", lambda: clock[0]):
+                R.remember(self.talk)
+                R.remember()
+                clock[0] = 1020.0
+                R.remember(second)
+                with self.assertRaises(KeyboardInterrupt):
+                    R.watch()
+                self.assertEqual(hung_up, [("%1", 1026.0)])
+                self.assertEqual(R.last_on_line(), second)
+
+    def test_a_transfer_hangs_up_everybody_who_is_on(self):
+        """The first one picked up late, during a call with the second one. Then you ask for the third one."""
+        second, third = R.Talk(R.agents()[1], "%2", 20, "t"), R.Talk(R.agents()[0], "%3", 30, "u")
+        on, order = {"%1", "%2"}, []
+
+        def hang(talk):
+            order.append(talk.pane)
+            self.assertLess(len(order), 20, "it keeps hanging up")
+            on.discard(talk.pane)
+            return True
+        for name, value in {"agents": lambda: [], "listens": lambda t: t.pane in on, "on_call": lambda t, state="": t == second and "%2" in on, "talk_of": lambda agent: third, "hang_up_talk": hang, "field_of": lambda t: "", "brief": lambda t, ids: None,
+                            "ring": lambda after=0: None, "devices_to_phone": lambda: None, "type_text": lambda t, text: order.append(text), "stop_tone": lambda: None}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        R.remember(second)
+        with self.assertRaises(R.Refused):
+            R.connect(third.agent)
+        self.assertEqual(order, ["%2", "%1", "/voice call"])
+
+    def test_after_a_longer_call_it_forgets_who_was_on_the_line(self):
+        for name, value in {"possible_talks": lambda: [self.talk], "close_line": lambda: True, "done_speaking": lambda: None, "began": lambda now=False: 0, "devices_back": lambda kinds: []}.items():
+            self.patch(name, value)
+        with mock.patch.object(R.time, "time", lambda now=time.time() - 61: now):
+            R.remember(self.talk)
+        self.assertEqual((R.close_all(), R.called()), ([], []))
+
+    def transfer(self):
+        """The first agent is on the line with a call bar this program does not know. Now it calls the second one."""
+        other = R.Talk(R.agents()[1], "%2", 20, "t")
+        self.typed = []
+        self.keys.clear()
+        for name, value in {"possible_talks": lambda: [self.talk, other], "listens": lambda t: t == self.talk and self.microphone, "talk_of": lambda agent: other, "field_of": lambda t: "", "device": lambda kind, name=None: True,
+                            "ring": lambda after=0: None, "brief": lambda t, ids: None, "devices_to_phone": lambda: None, "type_text": lambda t, text: self.typed.append((t.pane, text, self.microphone)), "stop_tone": lambda: None}.items():
+            self.patch(name, value)
+        R.remember(self.talk)
+        with self.assertRaises(R.Refused) as e:         # nobody picks up here, because the bar stays unknown
+            R.connect(other.agent)
+        return str(e.exception), other
+
+    def test_a_transfer_hangs_up_a_call_with_an_unknown_bar_first(self):
+        for after in ("", "Voice Call · listening"):        # the second one is just as unknown, so the app never says it is connected
+            self.microphone = True
+            self.patch("bottom_lines", lambda t, after=after: "" if self.microphone else after)
+            with self.subTest(after):
+                reason, other = self.transfer()
+                self.assertEqual((self.keys, self.typed), (["C-x", "h"], [("%2", "/voice call", False)]))
+                self.assertEqual(reason, f"{other.agent.name} did not pick up")
+
+    def test_no_transfer_while_the_first_one_still_listens(self):
+        self.works = False
+        reason, _ = self.transfer()
+        self.assertEqual((reason, self.typed), ("Writer did not hang up", []))
+        self.assertEqual(R.current_call(), self.talk)       # so the watcher and the app still see it
+
+    def test_the_same_bar_tells_who_picked_up_and_who_is_on_the_line(self):
+        for bar, there in (("  ✔ Call · listening · ctrl+x h", True), ("✔ Call · speaking", True), ("  ✔ Call · connecting", False), ("Voice Call · listening", False), ("      ✔ Call · listening", False), ("? help · ✔ Call · listening", False)):
+            self.bar = bar
+            with self.subTest(bar):
+                self.assertEqual(R.on_call(self.talk, "(listening|speaking)"), there)
+        self.bar = "  ✔ Call · connecting"
+        self.assertTrue(R.on_call(self.talk))
+
+    def test_dictating_in_another_session_is_not_a_call(self):
+        self.assertTrue(R.hang_up_talk(self.talk))
+        self.assertEqual(self.keys, [])
+
+
+class Microphone(Base):
+    def test_only_a_program_of_this_session_counts(self):
+        talk = R.Talk(R.agents()[0], "%1", 10, "s")
+        self.patch("sh", lambda argv, timeout=60: (0, "   10     1\n   20    10\n   30    20\n   40     1\n"))
+        for users, expected in ((set(), False), ({10}, True), ({30}, True), ({40}, False), ({99}, False), ({40, 20}, True)):
+            self.patch("microphone_users", lambda users=users: users)
+            with self.subTest(users):
+                self.assertEqual(R.listens(talk), expected)
+
+    def test_an_unreadable_process_list_counts_as_in_use(self):
+        self.patch("sh", lambda argv, timeout=60: (124, ""))
+        for users, expected in ((set(), False), ({40}, True)):
+            self.patch("microphone_users", lambda users=users: users)
+            self.assertEqual(R.listens(R.Talk(R.agents()[0], "%1", 10, "s")), expected)
+
+    def test_a_loop_in_the_process_list_ends(self):
+        self.patch("sh", lambda argv, timeout=60: (0, "   30    40\n   40    30\n"))
+        self.patch("microphone_users", lambda: {30})
+        self.assertFalse(R.listens(R.Talk(R.agents()[0], "%1", 10, "s")))
+
+    def test_only_input_counts(self):
+        facts = {(1, "prs#"): [5, 6, 7], (5, "piri"): [1], (6, "piri"): [0], (6, "piro"): [1], (6, "pir?"): [1], (5, "ppid"): [50], (6, "ppid"): [60], (7, "ppid"): [70]}
+        self.patch("core_audio", lambda thing, selector, kind: facts.get((thing, selector)))
+        self.assertEqual(R.microphone_users(), {50})
+
+    def test_without_an_answer_of_macos_it_is_unclear(self):
+        talk = R.Talk(R.agents()[0], "%1", 10, "s")
+        for name, value in {"core_audio": lambda *a: None, "alive": lambda pid: True, "field_of": lambda t: "", "bottom_lines": lambda t: "", "status_of": lambda pid: "waiting"}.items():
+            self.patch(name, value)
+        self.assertEqual((R.listens(talk), R.unclear(talk)), (False, True))
+        R.remember(talk)
+        self.assertFalse(R.hang_up_talk(talk))
+
+    @unittest.skipUnless(sys.platform == "darwin", "CoreAudio is on a Mac only")
+    def test_macos_can_be_asked(self):
+        self.assertIsNone(R.core_audio(1, "none", R.ctypes.c_uint32))
+        self.assertIsInstance(R.microphone_users(), set)
+
+
 class Calling(Base):
     """The order of a call, with stand-ins for the screen, the devices and the line."""
 
@@ -279,7 +544,7 @@ class Calling(Base):
                 "talk_of": lambda a: self.talks.get(a.id), "current_call": lambda: self.on, "possible_talks": lambda: [self.on] if self.on else [], "alive": lambda pid: True,
                 "field_of": lambda t: "", "unclear": lambda t: False, "brief": lambda t, ids: note(f"brief {t.agent.id}"), "announce": lambda what, name="": note(what), "ring": lambda after=0: note(f"ring {after}"),
                 "stop_tone": lambda: note("silence"), "phone_there": lambda: True, "hang_up_talk": self.hang, "type_text": self.type, "device": self.device, "close_line": lambda: note("line closed") or True,
-                "all_devices": lambda kind: self.there[kind], "quiet": lambda *a, **k: None, "wait_for": lambda thing, seconds, step=0.3: thing(), "bottom_lines": lambda t: "Call · listening" if self.on == t else "", "done_speaking": lambda: None}.items():
+                "all_devices": lambda kind: self.there[kind], "quiet": lambda *a, **k: None, "wait_for": lambda thing, seconds, step=0.3: thing(), "bottom_lines": lambda t: "  ✔ Call · listening · ctrl+x h to hang up" if self.on == t else "", "done_speaking": lambda: None}.items():
             self.patch(name, value)
 
     def device(self, kind, name=None):

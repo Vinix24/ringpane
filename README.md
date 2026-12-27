@@ -44,7 +44,7 @@ mkdir -p ~/.config/ringpane
 cp docs/config.example.json ~/.config/ringpane/config.json
 ```
 
-`build-driver` builds the second audio driver and prints how to install it. `build-line` puts RingpaneLine.app in `~/Applications`. Put your own sessions in `config.json`. Then `mac/ringpane check` says what is still missing and how to fix it. Start it with:
+`build-driver` builds the second audio driver and prints how to install it. `build-line` puts RingpaneLine.app in `~/Applications`. Put your own sessions in `config.json`. Then `mac/ringpane check` says which tools, audio devices and settings are still missing, and how to fix that. Start it with:
 
 ```bash
 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8443 http://127.0.0.1:10990
@@ -88,7 +88,7 @@ This is a first version. It does its job: you call an agent, talk with it, get t
 - **The sound is not compressed.** It uses about 180 MB an hour from the iPhone to the Mac, and less the other way.
 - **One call at a time,** because Claude Code uses the default audio devices of the Mac. During a call, other sound of the Mac goes to your iPhone too.
 - **An agent cannot call you.** That needs push messages and a paid Apple account.
-- **An update of Claude Code can break it.** Ringpane finds the call by looking at the screen of Claude Code and at the small file it keeps for every session in `~/.claude/sessions`. If that changes, calls are refused rather than typed blindly.
+- **An update of Claude Code can break it.** Ringpane finds the call by looking at the screen of Claude Code and at the small file it keeps for every session in `~/.claude/sessions`. If the input field looks different, calls are refused rather than typed blindly. If the call bar looks different, Ringpane says that nobody picked up and hangs up. When you hang up or get transferred, it also asks macOS whether Claude Code still uses the microphone. As long as it does, Ringpane says that it did not hang up, and keeps the microphone of your Mac away from it.
 - **Not tested yet:** long calls with the screen locked, moving from wifi to 5G, Bluetooth headsets, CarPlay, and a normal phone call coming in halfway.
 - iPhone and macOS only.
 

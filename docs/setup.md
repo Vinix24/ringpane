@@ -1,6 +1,6 @@
 # Setup
 
-`mac/ringpane check` tells you at any moment what is still missing.
+`mac/ringpane check` tells you which tools, audio devices and settings are still missing. It does not look at the service, `tailscale serve`, the pairing or the microphone permission.
 
 ## 1. The tools
 

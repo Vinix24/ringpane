@@ -17,6 +17,7 @@ An open question is never answered by a phone call. If the screen is unclear, th
 import array
 import base64
 import contextlib
+import ctypes
 import errno
 import fcntl
 import fnmatch
@@ -340,13 +341,51 @@ def bottom_lines(talk):
     return "\n".join([r for r in sh(["tmux", "capture-pane", "-p", "-t", talk.pane])[1].splitlines() if r.strip()][-4:])
 
 
-def on_call(talk):
+def on_call(talk, state=""):
     """Claude Code shows `✔ Call · listening · ctrl+x m to mute · ctrl+x h to hang up` at the bottom, also while a question is open."""
-    return bool(re.search(r"^ {0,4}\S Call · ", bottom_lines(talk), re.M))
+    return bool(re.search(rf"^ {{0,4}}\S Call · {state}", bottom_lines(talk), re.M))
+
+
+class Address(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("selector", "scope", "element")]
+
+
+def core_audio(thing, selector, kind):
+    """One property of CoreAudio, as a list. None when macOS does not answer."""
+    lib = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+    values, where = (kind * 1024)(), Address(*(int.from_bytes(t.encode(), "big") for t in (selector, "glob")), 0)
+    size = ctypes.c_uint32(ctypes.sizeof(values))
+    failed = lib.AudioObjectGetPropertyData(ctypes.c_uint32(thing), ctypes.byref(where), 0, None, ctypes.byref(size), values)
+    return None if failed else values[:size.value // ctypes.sizeof(kind)]
+
+
+def microphone_users():
+    """The processes that use a microphone now, according to macOS. None when it does not say. A process that stops halfway does not count."""
+    every = core_audio(1, "prs#", ctypes.c_uint32)
+    return None if every is None else {pid for p in every if any(core_audio(p, "piri", ctypes.c_uint32) or []) for pid in core_audio(p, "ppid", ctypes.c_int32) or []}
+
+
+def listens(talk):
+    """Whether this session uses a microphone. Claude Code does that in a program it starts itself. This still holds when the call bar looks different after an update."""
+    users = microphone_users()
+    if not users:
+        return False
+    parent = dict(map(int, r.split()) for r in sh(["ps", "-axo", "pid=,ppid="])[1].splitlines())
+    if not parent:          # not visible whose it is, so better too careful
+        return True
+    for pid in users:
+        up = dict(parent)
+        while pid and pid != talk.pid:
+            pid = up.pop(pid, 0)
+        if pid:
+            return True
+    return False
 
 
 def unclear(talk):
-    """Whether the screen shows something that may hide the call bar, such as a menu."""
+    """Whether a call may go on unseen: macOS does not say who uses the microphone, or the screen shows something that may hide the call bar, such as a menu."""
+    if microphone_users() is None:
+        return alive(talk.pid)
     if status_of(talk.pid) == "waiting":
         return False
     try:
@@ -434,26 +473,44 @@ def sent(talk, there):
 
 
 # ---- who is on the line ----------------------------------------------------------------------
-def last_on_line(talk=None):
-    """Who was called last. Written before the call, so a call never gets lost when a file is unreadable for a moment."""
-    f = STATE / "on-the-line.json"
-    if talk:
-        write_json(f, {**talk._asdict(), "agent": talk.agent._asdict()})
-        return talk
-    d = read_json(f)
-    talk = d and Talk(**{**d, "agent": Agent(**d["agent"])})
-    return talk if talk and alive(talk.pid) else None
+def called():
+    """The sessions this program called, the newest first: (talk, when, whether it was hung up since). One that was hung up stays in here for a minute, because Claude may still pick up."""
+    out = []
+    for d in read_json(STATE / "called.json") or []:
+        agent = Agent(**{**d["talk"]["agent"], "start": tuple(d["talk"]["agent"]["start"])})        # a file knows lists only
+        talk = Talk(**{**d["talk"], "agent": agent})
+        if alive(talk.pid):
+            out.append((talk, d["when"], d["over"]))
+    return out
+
+
+def remember(new=None):
+    """Everybody who was called before is hung up now. Forgets who was called more than a minute ago. `new` is written before the call, so a call never gets lost."""
+    rows = [(t, when, True) for t, when, _ in called() if time.time() - when < 60 and not (new and t.pane == new.pane)]
+    rows[:0] = [(new, time.time(), False)] if new else []
+    write_json(STATE / "called.json", [{"talk": {**t._asdict(), "agent": t.agent._asdict()}, "when": when, "over": over} for t, when, over in rows])
+
+
+def last_on_line():
+    """Who was called last and is not hung up yet."""
+    return next((t for t, _, over in called() if not over), None)
 
 
 def possible_talks():
-    last, rest = last_on_line(), []
+    ours, rest = [t for t, _, _ in called()], []
     with contextlib.suppress(Refused, OSError, ValueError, KeyError):
         rest = [t for a in agents() for t, _ in talks(a)]
-    return ([last] if last else []) + [t for t in rest if not last or t.pane != last.pane]
+    return ours + [t for t in rest if t.pane not in {o.pane for o in ours}]
 
 
 def current_call():
-    return next((t for t in possible_talks() if on_call(t)), None)
+    """Who is on the line. The call bar shows it for every session. For the ones this program called, macOS knows it too."""
+    return next((t for t in possible_talks() if on_call(t)), None) or next((t for t, _, _ in called() if listens(t)), None)
+
+
+def late():
+    """Who was hung up in the last minute and is on the line after all, because Claude picked up late."""
+    return [t for t, when, over in called() if over and time.time() - when < 60 and (on_call(t) or listens(t))]
 
 
 def ringing(id_=None):
@@ -687,16 +744,22 @@ def brief(talk, others):
 
 
 def hang_up_talk(talk):
-    """Hangs up this session and says whether that worked. Ctrl-x h does not answer an open question."""
+    """Hangs up this session and says whether that worked. Ctrl-x h does not answer an open question.
+
+    For a session this program called, macOS has the last word: as long as it uses a microphone, it did not hang up."""
+    ours = talk in [t for t, _, _ in called()]
+
+    def busy():
+        return on_call(talk) or ours and listens(talk)
     for _ in range(2):
-        if not on_call(talk):
+        if not busy():
             return not (talk == last_on_line() and unclear(talk))
         for key in ("C-x", "h"):
             leave_copy_mode(talk)
             sh(["tmux", "send-keys", "-t", talk.pane, key])
             time.sleep(0.3)
-        wait_for(lambda: not on_call(talk), 3)
-    return not on_call(talk)
+        wait_for(lambda: not busy(), 3)
+    return not busy()
 
 
 def connect(agent):
@@ -724,13 +787,17 @@ def connect(agent):
     brief(talk, [a.id for a in agents()])
     if field_of(talk):
         raise Refused(f"there is still text in the input field of {agent.name}")
-    if other and not hang_up_talk(other):
-        raise Refused(f"{other.agent.name} did not hang up")
+    busy, tries = other or current_call(), 0
+    while busy:                         # also somebody who was hung up before, and picked up late
+        tries += 1
+        if tries > 9 or not hang_up_talk(busy):
+            raise Refused(f"{busy.agent.name} did not hang up")
+        busy = current_call()
     devices_to_phone()
-    last_on_line(talk)
+    remember(talk)
     began(True)
     type_text(talk, "/voice call")
-    picked_up = wait_for(lambda: re.search(r"Call · (listening|speaking)", bottom_lines(talk)), 12)
+    picked_up = wait_for(lambda: on_call(talk, "(listening|speaking)"), 12)
     stop_tone()
     if not picked_up:
         raise Refused(f"{agent.name} did not pick up")
@@ -767,7 +834,7 @@ def close_all():
     stuck = sorted({n for n in who.values() if n})
     wrong += [f"{n} did not hang up. Look at that window" for n in stuck]
     if not stuck:
-        (STATE / "on-the-line.json").unlink(missing_ok=True)
+        remember()
     # If somebody is still on the line, the microphone stays on the phone device. No sound goes in there now.
     try:
         sound = devices_back(("output",) if stuck else ("input", "output"))
@@ -836,10 +903,19 @@ def watch():
             if time.time() - max(seen, began()) > AWAY:
                 return "iPhone gone"
             return "call ended" if nobody() else None
+        def over():
+            return not (line_pid() or current_call() or time.time() - began() < 60)
         while True:
             try:
-                if not (line_pid() or current_call() or time.time() - began() < 60):
-                    return 0
+                if over():
+                    with lock("call") as free:          # so nobody calls between looking and forgetting
+                        if free and over():
+                            remember()
+                            return 0
+                if line_pid() and late():       # during the next call, so only this one goes
+                    with lock("call") as free:
+                        for t in late() if free else []:
+                            log(action="hangup", agent=t.agent.id, result="ok" if hang_up_talk(t) else "partial", reason="picked up late")
                 if phone_there():
                     seen = time.time()
                 if why():
