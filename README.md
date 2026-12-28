@@ -24,6 +24,8 @@ Claude Code can already do the talking: `/voice call` turns a terminal session i
 - `RingpaneLine` is a small Swift program that carries the sound: 24 kHz, in packets of 20 milliseconds, each sealed with ChaCha20-Poly1305 and a key that is new for every line.
 - `ios/` is the app, in SwiftUI. It uses the echo cancellation of the iPhone. It is built to keep going with the screen locked and to move from wifi to 5G without a new call.
 
+Background: [how I got here](https://vincentvandeth.nl/blog/claude-code-voice-call-iphone-mac), from a first version with SonoBus, and why macOS filtered the caller out as echo.
+
 ## What you need
 
 - A Mac that stays on, with [Homebrew](https://brew.sh), [tmux](https://github.com/tmux/tmux), Python 3.9 or newer and Xcode 26 or newer. I only built it with Xcode 27.0 on macOS 27.0.1.
